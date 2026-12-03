@@ -30,6 +30,9 @@
 .unit-cards button[aria-pressed=true] { background: #f3f5ff; border-color: #7184ce; color: #344da8; }
 .unit-cards small { font-size: 12px; color: #677184; }
 @media (max-width: 700px) { .unit-cards { grid-template-columns: repeat(2,minmax(0,1fr)); } .unit-cards button { padding: 8px 10px; } }
+
+.auto-next-field { display: flex; align-items: center; gap: 10px; min-height: 44px; cursor: pointer; }
+.auto-next-field input { width: 18px; height: 18px; accent-color: var(--blue); }
 </style></head>
 <body><header class="header"><a class="wordmark" href="#learn" aria-label="TT word home">TT <span>word</span><span class="brand-dot">.</span></a><nav aria-label="Main navigation"><button data-view="learn" class="active">Learn</button><button data-view="library">Words</button><button data-view="favorites">Saved <span id="fav-count"></span></button></nav><button class="icon-button" data-action="settings" aria-label="Settings" title="Settings"><svg viewBox="0 0 24 24"><path d="M4 7h16M4 17h16M9 4v6M15 14v6"/></svg></button></header>
 <main id="main"><section id="learn-view"></section><section id="library-view" hidden></section><section id="session-view" hidden></section></main>
@@ -118,7 +121,7 @@ return{play,stop};
 
 'use strict';
 (function (root) {
-  const VERSION = 1, MAX_DAY_HISTORY = 3;
+  const VERSION = 1, PLAN_VERSION = 2, MAX_DAY_HISTORY = 3;
   const checked = new WeakMap(), wordCaches = new WeakMap();
   const object = value => value && typeof value === 'object' && !Array.isArray(value);
   const mapObject = () => Object.create(null);
@@ -141,7 +144,10 @@ return{play,stop};
     let value = wordCaches.get(words);
     if (!value) {
       const list = words.filter(w => w && typeof w.id === 'string');
-      value = { words: list, byId: new Map(list.map(w => [w.id, w])) };
+      const headwords = new Map(list.map(w => [w.id,
+        String(w.word || w.id).normalize('NFKC').trim().toLowerCase().replace(/[‘’]/g, "'").replace(/\s+/g, ' ')
+      ]));
+      value = { words: list, byId: new Map(list.map(w => [w.id, w])), headwords };
       wordCaches.set(words, value);
     }
     return value;
@@ -228,7 +234,7 @@ return{play,stop};
   function context(words, options) {
     const category = String(options.category ?? 'all'), unit = String(options.unit ?? 'all');
     const pool = indexFor(words).words.filter(w => (category === 'all' || w.category === category) && (unit === 'all' || String(w.unit) === unit));
-    return { category, unit, pool, ids: pool.map(w => w.id), key: encodeURIComponent(category) + '|' + encodeURIComponent(unit), mixed: category === 'all' };
+    return { category, unit, pool, headwords: indexFor(words).headwords, ids: pool.map(w => w.id), key: encodeURIComponent(category) + '|' + encodeURIComponent(unit), mixed: category === 'all' };
   }
   function mixedOrder(pool) {
     const groups = new Map();
@@ -271,7 +277,7 @@ return{play,stop};
     result.learnAnsweredIds = result.ids.filter(id => occurred(id, 'learnSeq'));
     result.choiceAnsweredIds = result.ids.filter(id => occurred(id, 'choiceSeq'));
     result.recallAnsweredIds = result.ids.filter(id => occurred(id, 'recallSeq'));
-    result.mixedAnsweredIds = result.ids.filter(id => occurred(id, 'choiceSeq') && occurred(id, 'recallSeq'));
+    result.mixedAnsweredIds = result.ids.filter(id => occurred(id, 'choiceSeq') || occurred(id, 'recallSeq'));
     result.remainingIds = result.ids.filter(id => !result.answeredIds.includes(id));
     result.choiceRemainingIds = result.ids.filter(id => !result.choiceAnsweredIds.includes(id));
     result.recallRemainingIds = result.ids.filter(id => !result.recallAnsweredIds.includes(id));
@@ -279,19 +285,28 @@ return{play,stop};
     return result;
   }
   function validCached(value, ctx, date, goal, round) {
-    return object(value) && value.date === date && value.goal === goal && value.round === round && value.scopeKey === ctx.key && Array.isArray(value.ids) && unique(value.ids).length === value.ids.length && value.ids.every(id => ctx.ids.includes(id)) && value.ids.length === Math.min(goal, ctx.ids.length) && Array.isArray(value.reviewIds);
+    return object(value) && value.planVersion === PLAN_VERSION && value.date === date &&
+      value.goal === goal && value.round === round && value.scopeKey === ctx.key &&
+      Array.isArray(value.reviewIds) && Array.isArray(value.ids) && value.ids.length <= goal &&
+      (value.ids.length === goal || value.poolSize === ctx.ids.length) &&
+      value.ids.every(id => ctx.ids.includes(id)) &&
+      new Set(value.ids.map(id => ctx.headwords.get(id))).size === value.ids.length;
   }
-  function reviewCandidates(state, planner, cycle, ctx, date, now) {
+  function reviewCandidates(planner, ctx, date) {
     const yesterday = previousDay(date);
-    return ctx.ids.map(id => {
-      const s = planner.stats[id], old = !!(s?.attempts || planner.legacySeen[id] || cycle.seen[id]);
-      if (!old) return null;
-      const yesterdayWrong = integer(s?.days[yesterday]?.wrong) > 0;
-      const difficult = !!(s && (s.wrong >= 2 || s.assisted > 0 || (s.lastWrong && s.lastWrong >= s.lastCorrect)));
-      const overdue = Number.isFinite(state.schedule?.[id]?.due) && state.schedule[id].due <= now;
-      const tier = yesterdayWrong ? 4 : difficult ? 3 : overdue ? 2 : 1;
-      return { id, tier, reason: yesterdayWrong ? 'yesterday-wrong' : difficult ? 'difficult' : overdue ? 'due' : 'previously-tested', hard: integer(s?.wrong) + integer(s?.assisted), last: timestamp(s?.lastAttempt), due: timestamp(state.schedule?.[id]?.due), random: Math.random() };
-    }).filter(Boolean).sort((a, b) => b.tier - a.tier || (a.tier === 2 ? a.due - b.due : 0) || b.hard - a.hard || a.last - b.last || a.random - b.random);
+    const candidates = [];
+    for (const id of ctx.ids) {
+      const s = planner.stats[id];
+      if (!s || s.days[date]?.attempts) continue;
+      const yesterdayWrong = !!s.days[yesterday]?.wrong;
+      const hard = s.wrong + s.assisted;
+      const difficult = hard > 0 && (s.lastOk === false || (hard >= 2 && s.wrong >= s.correct));
+      if (yesterdayWrong || difficult) {
+        candidates.push({ id, yesterdayWrong, reason: yesterdayWrong ? 'yesterday-wrong' : 'difficult', hard, last: s.lastAttempt });
+      }
+    }
+    return candidates.sort((a, b) => Number(b.yesterdayWrong) - Number(a.yesterdayWrong) ||
+      b.hard - a.hard || a.last - b.last);
   }
   function interleave(cycleIds, reviewIds) {
     const result = [], size = cycleIds.length + reviewIds.length; let c = 0, r = 0;
@@ -333,29 +348,56 @@ return{play,stop};
     if (options.force && !active) for (const [k, value] of Object.entries(p.plans)) if (value?.date === date && value.scopeKey === ctx.key && value.round === c.round) delete p.plans[k];
     const previous = Object.values(p.plans).filter(value => object(value) && value.scopeKey === ctx.key && value.date === date && value.round === c.round && Array.isArray(value.ids) && value.ids.every(id => ctx.ids.includes(id))).sort((a, b) => integer(b.revision) - integer(a.revision))[0];
     const target = Math.min(goal, ctx.ids.length);
-    let prefix = previous ? previous.ids.slice(0, target) : [];
+    let priorIds = previous ? previous.ids : [];
     // Keep a genuinely paused legacy session intact; unused source-order plans are intentionally not reused for Daily Mix.
     if (!previous && active && day(state.activeSession.start || 0) === date) {
       const s = state.activeSession;
-      if (String(s.category || 'all') === ctx.category && String(s.unit || 'all') === ctx.unit) prefix = cleanIds(s.ids, indexFor(words)).filter(id => ctx.ids.includes(id)).slice(0, target);
+      if (String(s.category || 'all') === ctx.category && String(s.unit || 'all') === ctx.unit) priorIds = cleanIds(s.ids, indexFor(words)).filter(id => ctx.ids.includes(id));
     }
     const startSeq = previous?.startSeq ?? Math.max(c.startSeq, p.dayStarts[date]);
-    const reviews = previous ? previous.reviewIds.filter(id => prefix.includes(id)) : [];
-    const reasons = Object.fromEntries(reviews.map(id => [id, previous.reviewReasons?.[id] || 'previously-tested']));
-    const selected = new Set(prefix), desiredReviews = goal > 1 ? Math.min(target - 1, Math.max(1, Math.round(target * 0.2))) : 0;
-    const candidates = reviewCandidates(state, p, c, ctx, date, day() === date ? Date.now() : localDate(date).getTime());
-    const extraReview = [];
+    const candidates = reviewCandidates(p, ctx, date);
+    const eligible = new Map(candidates.map(item => [item.id, item.reason]));
+    const selected = new Set(), prefix = [], reviews = [], reasons = {};
+    function add(id, group) {
+      const word = ctx.headwords.get(id);
+      if (selected.size >= target || selected.has(word)) return false;
+      selected.add(word);
+      group.push(id);
+      return true;
+    }
+    const priorReviews = new Set(previous?.reviewIds || []);
+    // When upgrading an old plan with duplicate entries, retain the version already answered.
+    const answeredWords = new Map();
+    for (const id of priorIds) {
+      if ((p.stats[id]?.days[date]?.lastSeq || 0) > startSeq) answeredWords.set(ctx.headwords.get(id), id);
+    }
+    for (const id of priorIds) {
+      const answered = answeredWords.get(ctx.headwords.get(id));
+      if (answered && answered !== id) continue;
+      if (priorReviews.has(id) && !answered && !eligible.has(id)) continue;
+      if (add(id, prefix) && priorReviews.has(id)) {
+        reviews.push(id);
+        reasons[id] = eligible.get(id) || previous?.reviewReasons?.[id];
+      }
+    }
+    const desiredReviews = Math.min(target - 1, Math.max(1, Math.round(target * 0.2)));
+    const extraReview = [], extraCycle = [];
+    const unseenWords = new Set(c.order.filter(id => !c.seen[id]).map(id => ctx.headwords.get(id)));
     for (const item of candidates) {
       if (reviews.length + extraReview.length >= desiredReviews || selected.size >= target) break;
-      if (!selected.has(item.id)) { selected.add(item.id); extraReview.push(item.id); reasons[item.id] = item.reason; }
+      // Let an unseen entry for this spelling progress through the coverage round.
+      if (c.seen[item.id] && unseenWords.has(ctx.headwords.get(item.id))) continue;
+      if (add(item.id, extraReview)) reasons[item.id] = item.reason;
     }
-    const extraCycle = [];
-    for (const id of c.order) if (!selected.has(id) && !c.seen[id] && selected.size < target) { selected.add(id); extraCycle.push(id); }
-    // If fewer unseen words remain than today's target, fill the rest with distinct review words; never reserve unseen coverage early.
-    for (const id of c.order) if (!selected.has(id) && selected.size < target) { selected.add(id); extraReview.push(id); reasons[id] = 'previously-tested'; }
+    for (const id of c.order) {
+      if (selected.size >= target) break;
+      if (!c.seen[id]) add(id, extraCycle);
+    }
     const ids = prefix.concat(interleave(extraCycle, extraReview));
-    cached = { key, date, goal, scopeKey: ctx.key, category: ctx.category, unit: ctx.unit, round: c.round,
-      ids, reviewIds: reviews.concat(extraReview), reviewReasons: reasons, startSeq, revision: ++p.planSerial, createdAt: Date.now() };
+    cached = { key, planVersion: PLAN_VERSION, poolSize: ctx.ids.length, date, goal,
+      scopeKey: ctx.key, category: ctx.category, unit: ctx.unit, round: c.round,
+      ids, reviewIds: reviews.concat(extraReview), reviewReasons: reasons, startSeq,
+      revision: ++p.planSerial, createdAt: Date.now() };
     p.plans[key] = cached; prune(p, key);
     const result = progress(p, cached); result.covered = ctx.ids.filter(id => c.seen[id]).length; result.total = ctx.ids.length; return result;
   }
@@ -865,13 +907,14 @@ const label={all:'All words',business:'Business',macro:'Macro',ela:'ELA',cet6:'C
 const collectionInfo={business:'Business & personal finance',macro:'Macroeconomics',ela:'English language arts',cet6:'Core vocabulary',extra:'General English',all:'All collections · 每日混合'};
 const I={sound:'M3 9h4l5-4v14l-5-4H3z M16 8c3 2 3 6 0 8 M19 5c5 4 5 10 0 14',star:'M12 3l3 6 7 1-5 5 1 7-6-3-6 3 1-7-5-5 7-1z',search:'M10 3a7 7 0 1 0 0 14 7 7 0 0 0 0-14 M15 15l6 6',close:'M6 6l12 12 M18 6L6 18',left:'M15 6l-6 6 6 6',right:'M9 6l6 6-6 6',check:'M5 12l4 4L20 5'};
 const ico=n=>`<svg viewBox="0 0 24 24" aria-hidden="true"><path d="${I[n]||I.check}"/></svg>`;
-let state={favorites:[],mastery:{},schedule:{},daily:{},history:[],activity:[],sessions:[],plans:{},settings:{goal:35,accent:'US',rate:0.9,testKind:'meaning'},schema:2,activeSession:null},storageOK=true;
+let state={favorites:[],mastery:{},schedule:{},daily:{},history:[],activity:[],sessions:[],plans:{},settings:{goal:35,autoNext:true,accent:'US',rate:0.9,testKind:'meaning'},schema:2,activeSession:null},storageOK=true;
 try{const raw=JSON.parse(localStorage.getItem(KEY)||'null');if(raw){state={...state,...raw,settings:{...state.settings,...raw.settings}};if(raw.schema!==2){state.schema=2;state.activeSession=null}}}catch{storageOK=false}
 for(const key of ['favorites','history','activity','sessions'])if(!Array.isArray(state[key]))state[key]=[];
 for(const key of ['mastery','schedule','daily','plans'])if(!state[key]||typeof state[key]!=='object'||Array.isArray(state[key]))state[key]={};
 state.favorites=state.favorites.filter(id=>map.has(id));if(!['US','UK'].includes(state.settings.accent))state.settings.accent='US';state.settings.goal=Math.max(1,Math.min(words.length,Math.round(Number(state.settings.goal)||35)));window.TTLearning?.ensure(state,words);
 let collectionOpen=false;
 const goal=()=>state.settings.goal;
+let advanceTimer=null;
 let choiceTimer=null,testKind=['meaning','spelling','mixed'].includes(state.settings.testKind)?state.settings.testKind:'meaning';
 let view='learn',category='all',unit='all',query='',page=1,sort='source',status='all',hide=false,mode='learn',session=null,summary=null,toastTimer,detailId=null;
 const day=(d=new Date())=>`${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
@@ -937,10 +980,14 @@ function planInfo(){const p=window.TTLearning.plan(state,words,{category,unit,da
 function plan(){return planInfo().ids}
 function planDone(p){if(mode==='learn')return p.learnAnsweredIds||[];return mode==='test'&&testKind==='meaning'?(p.choiceAnsweredIds||[]):mode==='test'&&testKind==='mixed'?(p.mixedAnsweredIds||[]):(p.recallAnsweredIds||[])}
 function figure(w){return window.TTIllustrations?.render(w)||''}
-function recordAttempt(id,ok,type,assisted=false){window.TTLearning?.record(state,words,id,{ok,type,assisted,at:Date.now(),learnComplete:session?.mode==='learn'&&type==='recall'&&ok&&(session.counts[id]||0)>=2})}
-function show(v){clearTimeout(choiceTimer);window.TTAudio?.stop();if(session&&v!=='session'){checkpoint();session=null}view=v;$$('main>section').forEach(el=>{el.hidden=el.id!==(v==='session'?'session-view':v==='learn'?'learn-view':'library-view');if(el.hidden)el.replaceChildren()});$$('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===v||(v==='session'&&b.dataset.view==='learn')));if(v==='learn')renderLearn();if(v==='library'||v==='favorites')renderLibrary();if(v==='session')renderSession();window.scrollTo({top:0,behavior:'auto'})}
+function recordAttempt(id, ok, type, assisted=false, match=ok) {
+  window.TTLearning?.record(state, words, id, {
+    ok, type, assisted, match, at: Date.now(), learnComplete: session?.mode === 'learn' && ok
+  });
+}
+function show(v){clearTimeout(advanceTimer);clearTimeout(choiceTimer);window.TTAudio?.stop();if(session&&v!=='session'){checkpoint();session=null}view=v;$$('main>section').forEach(el=>{el.hidden=el.id!==(v==='session'?'session-view':v==='learn'?'learn-view':'library-view');if(el.hidden)el.replaceChildren()});$$('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===v||(v==='session'&&b.dataset.view==='learn')));if(v==='learn')renderLearn();if(v==='library'||v==='favorites')renderLibrary();if(v==='session')renderSession();window.scrollTo({top:0,behavior:'auto'})}
 function renderCollections(){const done=completed().length;$('#learn-view').innerHTML=`<div class="collections-heading"><h1>Collections</h1><div class="daily-total"><b>${done}</b> / ${goal()} today</div></div><div class="collection-grid" aria-label="Word collections">${['business','macro','ela','cet6','extra','all'].map(id=>{const count=id==='all'?words.length:words.filter(w=>w.category===id).length;return `<button class="collection-card" data-collection="${id}" aria-label="Open ${id==='all'?'Daily mix':esc(label[id])}, ${count} words"><span class="collection-title">${id==='all'?'Daily mix':esc(label[id])}</span><span class="collection-description">${esc(collectionInfo[id])}</span><span class="collection-count">${count.toLocaleString()} <small>words</small></span></button>`}).join('')}</div><div class="collections-foot"><button class="text-button" data-action="settings">${goal()} words / day · 调整</button>${state.activeSession?.ids?.length?'<button class="text-button" data-action="resume">Resume session</button>':'<span>Learn at your pace.</span>'}</div>`}
-function renderLearn(){if(!collectionOpen)return renderCollections();const p=planInfo(),ids=p.ids,inPlan=ids.filter(id=>planDone(p).includes(id)).length,dueCount=scope().filter(w=>due(w.id)).length,reviewCount=p.reviewIds.length;const active=state.activeSession;const hasActive=active?.ids?.length>0&&active.category===category&&active.unit===unit&&active.ids.every(id=>{const w=map.get(id);return w&&(category==='all'||category===w.category)&&(unit==='all'||unit===w.unit)});$('#learn-view').innerHTML=`<button class="text-button collection-back" data-action="collections">All collections</button><div class="intro collection-intro"><div><h1>${category==='all'?'Daily mix':esc(label[category])}</h1><p>${esc(collectionInfo[category])}</p></div><span class="daily-total"><b>${completed().length}</b> / ${goal()} today</span></div>${scopeHTML()}${hasActive?`<div class="resume-note"><span>Continue your last session.</span><button class="button" data-action="resume">Resume 继续</button></div>`:''}<div class="mode-tabs" role="tablist" aria-label="Study mode"><button role="tab" aria-selected="${mode==='learn'}" class="${mode==='learn'?'active':''}" data-mode="learn">Learn <small>学习</small></button><button role="tab" aria-selected="${mode==='test'}" class="${mode==='test'?'active':''}" data-mode="test">Test <small>测试</small></button></div>${mode==='test'?testKindControls():''}<div class="learning-start"><div><h2>${mode==='learn'?'Meaning, then spelling.':testKind==='meaning'?'Choose the meaning.':testKind==='mixed'?'Recall. Choose. Spell.':'Recall it. Spell it.'}</h2><p>${mode==='learn'?'先选中文释义，再练英文拼写。':testKind==='meaning'?'看英文，选择对应的中文意思。':testKind==='mixed'?'先选中文释义，再用拼写回忆。':'看中文，输入英文。'}</p></div><button class="button primary start-button" data-action="start" ${ids.length?'':'disabled'}>${inPlan>=ids.length?'Complete 已完成':mode==='learn'?'Start 学习':'Start 测试'} · ${Math.max(0,ids.length-inPlan)}</button></div><div class="plan-note"><span>${inPlan} / ${ids.length} completed · Round ${p.round}</span><span>${reviewCount} review · 旧错词 / 难词</span><button class="text-button" data-action="practice-due" ${dueCount?'':'disabled'}>Review due · ${dueCount}</button></div>`}
+function renderLearn(){if(!collectionOpen)return renderCollections();const p=planInfo(),ids=p.ids,inPlan=ids.filter(id=>planDone(p).includes(id)).length,dueCount=scope().filter(w=>due(w.id)).length,reviewCount=p.reviewIds.length;const active=state.activeSession;const hasActive=active?.ids?.length>0&&active.category===category&&active.unit===unit&&active.ids.every(id=>{const w=map.get(id);return w&&(category==='all'||category===w.category)&&(unit==='all'||unit===w.unit)});$('#learn-view').innerHTML=`<button class="text-button collection-back" data-action="collections">All collections</button><div class="intro collection-intro"><div><h1>${category==='all'?'Daily mix':esc(label[category])}</h1><p>${esc(collectionInfo[category])}</p></div><span class="daily-total"><b>${completed().length}</b> / ${goal()} today</span></div>${scopeHTML()}${hasActive?`<div class="resume-note"><span>Continue your last session.</span><button class="button" data-action="resume">Resume 继续</button></div>`:''}<div class="mode-tabs" role="tablist" aria-label="Study mode"><button role="tab" aria-selected="${mode==='learn'}" class="${mode==='learn'?'active':''}" data-mode="learn">Learn <small>学习</small></button><button role="tab" aria-selected="${mode==='test'}" class="${mode==='test'?'active':''}" data-mode="test">Test <small>测试</small></button></div>${mode==='test'?testKindControls():''}<div class="learning-start"><div><h2>${mode==='learn'?'Meaning & spelling.':testKind==='meaning'?'Choose the meaning.':testKind==='mixed'?'Recall. Choose. Spell.':'Recall it. Spell it.'}</h2><p>${mode==='learn'?'每词一题，错词稍后重练。':testKind==='meaning'?'看英文，选择对应的中文意思。':testKind==='mixed'?'每词一题，释义与拼写交替。':'看中文，输入英文。'}</p></div><button class="button primary start-button" data-action="start" ${ids.length?'':'disabled'}>${inPlan>=ids.length?'Complete 已完成':mode==='learn'?'Start 学习':'Start 测试'} · ${Math.max(0,ids.length-inPlan)}</button></div><div class="plan-note"><span>${inPlan} / ${ids.length} completed · Round ${p.round}</span><span>${reviewCount} review · 旧错词 / 难词</span><button class="text-button" data-action="practice-due" ${dueCount?'':'disabled'}>Review due · ${dueCount}</button></div>`}
 
 function filtered(){let a=scope().filter(w=>view!=='favorites'||fav(w.id));if(status!=='all')a=a.filter(w=>known(w.id)===status);const q=query.toLowerCase().trim();if(q){const ts=q.split(/\s+/);a=a.filter(w=>ts.every(t=>`${w.word} ${w.cn} ${w.definition||''} ${w.example||''} ${w.exampleCN||''}`.toLowerCase().includes(t)));a.sort((x,y)=>Number(y.word.toLowerCase()===q)-Number(x.word.toLowerCase()===q))}if(sort==='az')a.sort((a,b)=>a.word.localeCompare(b.word,'en'));return a}
 function renderRows(){const a=filtered(),max=Math.max(1,Math.ceil(a.length/12));page=Math.max(1,Math.min(max,page));const rows=a.slice((page-1)*12,page*12);$('#result-count').textContent=`${a.length.toLocaleString()} words`;$('#rows').innerHTML=rows.length?rows.map(w=>`<div class="word-row"><div><button class="word-button" data-word="${esc(w.id)}">${esc(w.word)}</button><small>${esc(label[w.category])} · ${esc(unitLabel(w.category,w.unit))}</small></div><div><div lang="zh-CN" class="translation ${hide?'concealed':''}">${esc(w.cn)}</div>${known(w.id)==='known'?'<span class="list-status">Learned</span>':known(w.id)==='learning'?'<span class="list-status">Learning</span>':''}</div><div class="row-actions"><button class="icon-button" data-speak="${esc(w.id)}" aria-label="Play ${esc(w.word)}">${ico('sound')}</button><button class="icon-button ${fav(w.id)?'starred':''}" data-favorite="${esc(w.id)}" aria-label="${fav(w.id)?'取消收藏':'收藏'} ${esc(w.word)}" aria-pressed="${fav(w.id)}">${ico('star')}</button></div></div>`).join(''):`<div class="empty"><b>${view==='favorites'&&!query?'No saved words yet':'No results'}</b>${view==='favorites'?'Tap a star to save a word.':'Try a different word or collection.'}</div>`;$('#pagination').innerHTML=`<span>${a.length?`${(page-1)*12+1}–${Math.min(page*12,a.length)} / ${a.length.toLocaleString()}`:'0 words'}</span><div><button class="icon-button" data-page="prev" aria-label="Previous page" ${page===1?'disabled':''}>${ico('left')}</button><span>${page} / ${max}</span><button class="icon-button" data-page="next" aria-label="Next page" ${page===max?'disabled':''}>${ico('right')}</button></div>`}
@@ -949,42 +996,176 @@ function renderLibrary(){const favorite=view==='favorites';$('#library-view').in
 function audioHTML(w){const ph=state.settings.accent==='UK'?w.phoneticUK:w.phoneticUS;return `<div class="audio-line"><div><span>${esc(ph||'')}</span><button class="icon-button" data-speak="${esc(w.id)}" aria-label="Play ${esc(w.word)}">${ico('sound')}</button><span style="font-size:12px">${state.settings.accent==='UK'?'UK':'US'}</span></div><span class="audio-origin" data-audio-origin="${esc(w.id)}">Audio source shown on playback</span></div>`}
 function sourceHTML(w){return `<div class="source-note">${esc(catMap.get(w.category)?.name)} · ${esc(unitLabel(w.category,w.unit))}${w.page?' · PDF 第 '+w.page+' 页':''}${w.number?' · 原表 #'+w.number:''}${w.ocr?` · 扫描识别词条`:''}</div>`}
 function wordHTML(w){return `<h2 class="display-word">${esc(w.word)}</h2>${audioHTML(w)}<div class="word-meaning" lang="zh-CN">${esc(w.cn)}</div>${figure(w)}${w.definition?`<p class="word-definition">${esc(w.definition)}</p>`:''}${w.example?`<div class="word-example">${esc(w.example)}<small>${esc(w.exampleCN)}</small></div>`:''}`}
-function modal(title,body,foot=''){const d=$('#dialog');d.innerHTML=`<div class="dialog-head"><h2 id="dialog-title">${esc(title)}</h2><button class="icon-button" data-action="close-dialog" aria-label="关闭">${ico('close')}</button></div><div class="dialog-body">${body}</div>${foot?`<div class="dialog-foot">${foot}</div>`:''}`;if(!d.open)d.showModal()}
+function modal(title,body,foot=''){clearTimeout(advanceTimer);const d=$('#dialog');d.innerHTML=`<div class="dialog-head"><h2 id="dialog-title">${esc(title)}</h2><button class="icon-button" data-action="close-dialog" aria-label="关闭">${ico('close')}</button></div><div class="dialog-body">${body}</div>${foot?`<div class="dialog-foot">${foot}</div>`:''}`;if(!d.open)d.showModal()}
 function openWord(id){const w=map.get(id);if(!w)return;detailId=id;state.history=[id,...state.history.filter(x=>x!==id)].slice(0,30);save();modal('Word details',`<div class="detail-body"><h2 class="detail-word">${esc(w.word)}</h2>${audioHTML(w)}<div class="word-meaning" lang="zh-CN">${esc(w.cn)}</div>${figure(w)}${w.definition?`<p class="word-definition">${esc(w.definition)}</p>`:''}${w.example?`<div class="word-example">${esc(w.example)}<small>${esc(w.exampleCN)}</small></div>`:''}${sourceHTML(w)}<div class="detail-actions"><button class="button ${fav(id)?'starred':''}" data-favorite="${esc(id)}">${ico('star')}${fav(id)?'Saved':'Save word'}</button><button class="button" data-action="learn-one" data-id="${esc(id)}">Learn this word</button></div></div>`)}
 function testKindControls(){return `<div class="test-kind-tabs" role="group" aria-label="测试题型">${[['meaning','Meaning','释义选择'],['spelling','Spelling','拼写'],['mixed','Mixed','综合']].map(([id,en,cn])=>`<button class="${testKind===id?'active':''}" data-test-kind="${id}" aria-pressed="${testKind===id}">${en} <small>${cn}</small></button>`).join('')}</div>`}
-function start(m,ids,sessionTitle,kind,p){if(!ids.length){toast('今日计划已完成，可以继续复习或明天再来。');return}mode=m;if(m==='test'){testKind=kind||testKind;state.settings.testKind=testKind}session={engineVersion:3,mode:m,testKind:m==='learn'?'mixed':testKind,ids:unique(ids),reviewIds:p?.reviewIds||[],round:p?.round||1,category,unit,scopeName:sessionTitle||scopeName(),group:0,cursor:0,queue:[],counts:{},choiceCounts:{},testResults:{choice:{},recall:{}},results:{},trials:0,correct:0,choiceTrials:0,choiceCorrect:0,feedback:null,start:Date.now()};summary=null;if(m==='learn')buildGroup();else session.queue=session.testKind==='mixed'?[...shuffle(session.ids).map(id=>({id,type:'choice'})),...shuffle(session.ids).map(id=>({id,type:'recall'}))]:shuffle(session.ids).map(id=>({id,type:session.testKind==='meaning'?'choice':'recall'}));checkpoint();show('session')}
-function buildGroup(){const group=session.ids.slice(session.group*5,session.group*5+5);session.groupIds=group;session.queue=[...group.map(id=>({id,type:'study'})),...shuffle(group).map(id=>({id,type:'choice'})),...shuffle(group).map(id=>({id,type:'recall'}))];session.cursor=0;session.feedback=null}
-function upgradeSession(s){s.testResults=s.testResults||{choice:{},recall:{}};s.reviewIds=s.reviewIds||[];if(s.engineVersion===3)return s;s.engineVersion=3;s.testKind=s.mode==='learn'?'mixed':'spelling';s.choiceCounts={};s.choiceTrials=0;s.choiceCorrect=0;for(const [id,n] of Object.entries(s.counts||{}))if(n>=3)s.choiceCounts[id]=1;if(s.mode==='learn'){const ids=s.groupIds||s.ids.slice(s.group*5,s.group*5+5);s.groupIds=ids;const needs=ids.filter(id=>!s.choiceCounts[id]);s.queue.splice(s.cursor+(s.feedback?1:0),0,...shuffle(needs).map(id=>({id,type:'choice'})))}return s}
-function retryTask(id,type){const remaining=session.queue.length-session.cursor-1;if(remaining<3){const others=shuffle((session.groupIds||session.ids).filter(x=>x!==id));for(let n=0;n<3-remaining&&others.length;n++)session.queue.push({id:others[n%others.length],type,filler:true});session.queue.push({id,type})}else session.queue.splice(session.cursor+4,0,{id,type})}
+function questionQueue(ids, kind, startIndex=0) {
+  return shuffle(ids).map((id, index) => {
+    const spelling = kind === 'spelling' || (kind === 'mixed' && (startIndex + index) % 2 === 1);
+    return {id, type: spelling ? 'recall' : 'choice'};
+  });
+}
+function start(m,ids,sessionTitle,kind,p) {
+  if (!ids.length) { toast('今日计划已完成，可以继续复习或明天再来。'); return; }
+  mode = m;
+  if (m === 'test') { testKind = kind || testKind; state.settings.testKind = testKind; }
+  session = {
+    engineVersion:4, mode:m, testKind:m==='learn'?'mixed':testKind, ids:unique(ids),
+    reviewIds:p?.reviewIds||[], round:p?.round||1, category, unit, scopeName:sessionTitle||scopeName(),
+    group:0, cursor:0, queue:[], results:{}, trials:0, correct:0, choiceTrials:0, choiceCorrect:0,
+    feedback:null, start:Date.now()
+  };
+  summary = null;
+  if (m === 'learn') buildGroup();
+  else session.queue = questionQueue(session.ids, session.testKind);
+  checkpoint();
+  show('session');
+}
+function buildGroup() {
+  const start = session.group * 5;
+  const group = session.ids.slice(start,start + 5);
+  session.groupIds = group;
+  session.queue = [...group.map(id=>({id,type:'study'})), ...questionQueue(group,'mixed',start)];
+  session.cursor = 0;
+  session.feedback = null;
+}
+function upgradeSession(s) {
+  if (s.engineVersion === 4) return s;
+  s.engineVersion = 4;
+  s.reviewIds ||= [];
+  s.results ||= {};
+  s.testKind ||= s.mode === 'learn' ? 'mixed' : 'spelling';
+  s.choiceTrials ||= 0;
+  s.choiceCorrect ||= 0;
+  const learning = s.mode === 'learn';
+  const current = s.queue[s.cursor];
+  const currentFeedback = current && s.feedback;
+  const oldChoices = s.testResults?.choice || {};
+  const oldRecalls = s.testResults?.recall || {};
+  for (const id of s.ids) {
+    if (!learning) {
+      if (oldChoices[id] !== undefined || oldRecalls[id] !== undefined) {
+        s.results[id] = oldRecalls[id] ?? oldChoices[id];
+      }
+    } else if (s.results[id] !== false && (s.choiceCounts?.[id] || s.counts?.[id])) {
+      s.results[id] = true;
+    }
+  }
+  const group = learning ? s.ids.slice(s.group*5,s.group*5+5) : s.ids;
+  const done = id => learning ? s.results[id] === true : Object.hasOwn(s.results,id);
+  const queued = new Set();
+  const previews = new Set();
+  const queue = [];
+  if (currentFeedback) queue.push(current);
+  for (const task of s.queue.slice(s.cursor + (currentFeedback ? 1 : 0))) {
+    if (done(task.id) || task.filler || !group.includes(task.id)) continue;
+    if (task.type === 'study') {
+      if (!previews.has(task.id)) { previews.add(task.id); queue.push(task); }
+    } else if (!queued.has(task.id)) {
+      queued.add(task.id);
+      queue.push(task);
+    }
+  }
+  // An old failed question can have no pending retry until the feedback has been dismissed.
+  for (const id of group) if (!done(id) && !queued.has(id)) {
+    queue.push({id, type:current?.id===id && current.type==='recall' ? 'recall' : s.testKind==='spelling' ? 'recall' : 'choice'});
+  }
+  s.queue = queue;
+  s.cursor = 0;
+  s.feedback = currentFeedback || null;
+  if (!s.feedback && queue[0] !== current) s.assisted = false;
+  return s;
+}
 function glossParts(text){const normalized=String(text).normalize('NFKC').toLowerCase();return unique(normalized.split(/[；;，,、/／]+/).map(x=>x.replace(/[\p{P}\p{Z}\s]/gu,'')).filter(x=>x.length>=2))}
 function makeChoiceOptions(w){const meaning=glossParts(w.cn),aliases=accepted(w),sameMeaning=x=>{const parts=glossParts(x.cn);return parts.some(p=>meaning.includes(p))};const eligible=x=>x.id!==w.id&&x.cn!==w.cn&&!accepted(x).some(a=>aliases.includes(a))&&!sameMeaning(x);const priority=shuffle(words.filter(x=>x.category===w.category&&x.unit===w.unit&&eligible(x)));const rest=shuffle(words.filter(x=>x.category===w.category&&x.unit!==w.unit&&eligible(x)));const other=shuffle(words.filter(x=>x.category!==w.category&&eligible(x)));const chosen=[w];for(const x of [...priority,...rest,...other]){if(chosen.some(y=>y.id===x.id||y.cn===x.cn||glossParts(y.cn).some(p=>glossParts(x.cn).includes(p))))continue;chosen.push(x);if(chosen.length===4)break}return shuffle(chosen.map(x=>x.id))}
 function ensureChoice(task,w){if(!Array.isArray(task.options)||!task.options.includes(w.id)||task.options.some(id=>!map.has(id)))task.options=makeChoiceOptions(w);if(!task.revealAt)task.revealAt=Date.now()+4000;if(Date.now()>=task.revealAt)task.revealed=true}
 function revealChoices(focus=false){if(!session||session.feedback)return;const task=session.queue[session.cursor];if(task?.type!=='choice')return;task.revealed=true;clearTimeout(choiceTimer);checkpoint();const area=$('#choice-options'),button=$('#choice-reveal');if(area)area.hidden=false;if(button)button.hidden=true;if(focus)$('#choice-options button')?.focus({preventScroll:true})}
 function choiceHTML(task,w){ensureChoice(task,w);const answered=!!session.feedback;return `<div class="session-kicker">Choose the meaning <span lang="zh-CN">· 选中文释义</span></div><h2 class="display-word choice-word">${esc(w.word)}</h2>${audioHTML(w)}${figure(w)}<div id="choice-reveal" class="choice-reveal" ${task.revealed||answered?'hidden':''}><p lang="zh-CN">先想一想，再看选项</p><button class="text-button" data-action="show-choices">Show choices 显示选项</button></div><div class="choice-options" id="choice-options" aria-label="中文释义选项" ${task.revealed||answered?'':'hidden'}>${task.options.map((id,i)=>{const option=map.get(id),right=id===w.id,selected=session.feedback?.selection===id;return `<button class="choice-option ${answered&&right?'correct':answered&&selected?'incorrect':''}" data-choice="${esc(id)}" aria-pressed="${!!selected}" ${answered?'disabled':''}><span class="choice-letter">${String.fromCharCode(65+i)}</span><span class="choice-gloss" lang="zh-CN">${esc(option.cn)}</span>${answered&&right?'<span class="choice-result">正确</span>':answered&&selected?'<span class="choice-result">已选</span>':''}</button>`}).join('')}</div>${answered?feedbackHTML(w):''}`}
-function choiceProgress(id,ok,countToday=true){const today=day();if(countToday)state.daily[today]=unique([...(state.daily[today]||[]),id]);if(!ok){schedule(id,false)}else if(known(id)==='known'){const old=state.schedule[id]||{};state.schedule[id]={...old,step:old.step||0,due:Math.max(old.due||0,Date.now()+86400000)}}else{state.mastery[id]='learning';state.schedule[id]={step:0,due:Date.now()+10*60000}}state.activity.unshift({id,value:known(id),mode:'meaning',time:Date.now()});state.activity=state.activity.slice(0,300)}
+function choiceProgress(id, ok, countToday) {
+  const today = day();
+  if (countToday) state.daily[today] = unique([...(state.daily[today]||[]),id]);
+  if (ok) {
+    const old = state.schedule[id] || {};
+    if (known(id) !== 'known') state.mastery[id] = 'learning';
+    state.schedule[id] = {...old, step:old.step||0, due:Math.max(old.due||0,Date.now()+86400000)};
+  } else schedule(id,false);
+  state.activity.unshift({id,value:known(id),mode:'meaning',time:Date.now()});
+  state.activity = state.activity.slice(0,300);
+}
 const norm=t=>t.normalize('NFKC').toLowerCase().replace(/[’‘]/g,"'").replace(/[^a-z0-9']/g,'');
 function accepted(w){const raw=w.word.replace(/[–—]/g,'-'),alts=raw.split(/\s+\/\s+/);const forms=[];for(const a of [raw,...alts]){forms.push(a,a.replace(/\([^)]*\)/g,''));for(const m of a.matchAll(/\(([A-Za-z][A-Za-z0-9 -]{1,20})\)/g))if(/^[A-Z0-9 -]+$/.test(m[1]))forms.push(m[1])}return unique(forms.map(norm).filter(Boolean))}
 function schedule(id,ok){const old=state.schedule[id]||{},today=day();state.mastery[id]=ok?'known':'learning';if(ok){if(old.lastSuccessDay===today){state.schedule[id]={...old,due:Math.max(old.due||0,Date.now()+86400000)};return}const step=Math.min(5,(old.step||0)+1);state.schedule[id]={step,due:Date.now()+[1,3,7,14,30][step-1]*86400000,lastSuccessDay:today}}else state.schedule[id]={step:0,due:Date.now()+10*60000,lastSuccessDay:old.lastSuccessDay||null}}
 function progress(id,ok,m){const today=day();if(!Array.isArray(state.daily[today]))state.daily[today]=[];state.daily[today]=unique([...state.daily[today],id]);state.activity.unshift({id,value:ok?'known':'learning',mode:m,time:Date.now()});state.activity=state.activity.slice(0,300);schedule(id,ok)}
-function renderSession(){clearTimeout(choiceTimer);if(!session){if(summary)return renderSummary();return show('learn')}const task=session.queue[session.cursor];if(!task)return nextTask();const w=map.get(task.id);if(!w){session.cursor++;return renderSession()}
-if(session.mode==='learn'&&session.engineVersion===3&&task.type==='recall'&&!session.feedback&&!session.choiceCounts[w.id]){const pending=session.queue.slice(session.cursor+1).some(t=>t.id===w.id&&t.type==='choice');if(pending){session.queue.push(task);session.cursor++}else session.queue.splice(session.cursor,0,{id:w.id,type:'choice'});checkpoint();return renderSession()}
-const studied=Object.keys(session.counts).filter(id=>session.counts[id]>=3).length,testDone=Object.keys(session.results).length;const percent=session.mode==='learn'?studied/session.ids.length:testDone/session.ids.length;
+function renderSession(){clearTimeout(advanceTimer);clearTimeout(choiceTimer);if(!session){if(summary)return renderSummary();return show('learn')}const task=session.queue[session.cursor];if(!task)return nextTask();const w=map.get(task.id);if(!w){session.cursor++;return renderSession()}
+const studied=Object.values(session.results).filter(Boolean).length,testDone=Object.keys(session.results).length;
+const percent=session.mode==='learn'?studied/session.ids.length:testDone/session.ids.length;
 const reviewTag=session.reviewIds?.includes(w.id)?' · Review 复习':'';
 const taskName=task.type==='choice'?'Meaning · 释义选择':task.type==='recall'?'Spelling · 拼写回忆':'Listen & learn';
-$('#session-view').innerHTML=`<div class="session-header"><span><b>${esc(session.scopeName)}</b> · ${session.mode==='learn'?'Learn':'Test'}</span><button class="text-button" data-action="pause">Save & exit</button></div><div class="progress"><span style="width:${Math.min(100,percent*100)}%"></span></div><div class="session-header"><span>${session.mode==='learn'?`Set ${session.group+1} / ${Math.ceil(session.ids.length/5)} · ${taskName}${reviewTag}`:taskName+reviewTag}</span><span>${session.mode==='learn'?studied:testDone} / ${session.ids.length} complete</span></div><div class="session-card">${task.type==='study'?`<div class="session-kicker">Listen & learn</div>${wordHTML(w)}<p class="context">${esc(unitLabel(w.category,w.unit))}</p>`:task.type==='choice'?choiceHTML(task,w):`<div class="session-kicker">${task.filler?'Quick review · 再回忆':session.mode==='learn'?`Recall ${Math.min(3,session.counts[w.id]||0)} / 3 · 输入英文`:'Type the English word · 看中文，拼英文'}</div><div class="recall-meaning" lang="zh-CN">${esc(w.cn)}</div>${figure(w)}${session.feedback?feedbackHTML(w):`<form class="answer-form" id="answer-form"><label class="sr-only" for="answer">英文答案</label><input id="answer" name="answer" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type English · 输入英文" aria-label="英文答案"><button class="button primary" type="submit">Check 核对</button></form><div class="hint-line" id="hint-line"></div>`}`}</div><div class="session-actions">${task.type==='study'?'<button class="button primary" data-action="study-next">Continue 继续</button>':session.feedback?'<button class="button primary" data-action="next-task">Continue 继续</button>':task.type==='choice'?'<button class="text-button" data-action="dont-know">Show answer 查看答案</button>':'<button class="text-button" data-action="hint">Hint 提示</button><span style="color:#d0d4dc;font-size:12px">·</span><button class="text-button" data-action="dont-know">Show answer 查看答案</button>'}</div><p class="session-note">${task.type==='study'?'Next: meaning, then spelling. · 接下来选词义、练拼写':session.feedback?(session.feedback.ok?'Keep going.':'Read the answer, then try again. · 记住答案，再试一次'):task.type==='choice'?'选择后立即核对 · 也可按 1–4 作答':'Capitalization and spacing do not affect your score. · 忽略大小写与空格'}</p>`;
-if(task.type==='recall'&&!session.feedback)$('#answer').focus({preventScroll:true});if(session.feedback)$('[data-action="next-task"]').focus({preventScroll:true});if(task.type==='choice'&&!session.feedback&&!task.revealed){const active=session,index=session.cursor;choiceTimer=setTimeout(()=>{if(session===active&&session.cursor===index)revealChoices(false)},Math.max(0,task.revealAt-Date.now()))}if(task.type==='choice')checkpoint()}
+$('#session-view').innerHTML=`<div class="session-header"><span><b>${esc(session.scopeName)}</b> · ${session.mode==='learn'?'Learn':'Test'}</span><button class="text-button" data-action="pause">Save & exit</button></div><div class="progress"><span style="width:${Math.min(100,percent*100)}%"></span></div><div class="session-header"><span>${session.mode==='learn'?`Set ${session.group+1} / ${Math.ceil(session.ids.length/5)} · ${taskName}${reviewTag}`:taskName+reviewTag}</span><span>${session.mode==='learn'?studied:testDone} / ${session.ids.length} complete</span></div><div class="session-card">${task.type==='study'?`<div class="session-kicker">Listen & learn</div>${wordHTML(w)}<p class="context">${esc(unitLabel(w.category,w.unit))}</p>`:task.type==='choice'?choiceHTML(task,w):`<div class="session-kicker">Type the English word · 看中文，拼英文</div><div class="recall-meaning" lang="zh-CN">${esc(w.cn)}</div>${figure(w)}${session.feedback?feedbackHTML(w):`<form class="answer-form" id="answer-form"><label class="sr-only" for="answer">英文答案</label><input id="answer" name="answer" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Type English · 输入英文" aria-label="英文答案"><button class="button primary" type="submit">Check 核对</button></form><div class="hint-line" id="hint-line"></div>`}`}</div><div class="session-actions">${task.type==='study'?'<button class="button primary" data-action="study-next">Continue 继续</button>':session.feedback?(session.feedback.ok && state.settings.autoNext ? '' : '<button class="button primary" data-action="next-task">Continue 继续</button>'):task.type==='choice'?'<button class="text-button" data-action="dont-know">Show answer 查看答案</button>':'<button class="text-button" data-action="hint">Hint 提示</button><span style="color:#d0d4dc;font-size:12px">·</span><button class="text-button" data-action="dont-know">Show answer 查看答案</button>'}</div><p class="session-note">${task.type==='study'?'看词记义，稍后作答':session.feedback?(session.feedback.ok?(state.settings.autoNext?'下一题…':'答对了'):'Read the answer, then try again. · 记住答案，再试一次'):task.type==='choice'?'选择后立即核对 · 也可按 1–4 作答':'Capitalization and spacing do not affect your score. · 忽略大小写与空格'}</p>`;
+if(task.type==='recall'&&!session.feedback)$('#answer').focus({preventScroll:true});if(session.feedback){$('[data-action="next-task"]')?.focus({preventScroll:true});scheduleAutoNext()}if(task.type==='choice'&&!session.feedback&&!task.revealed){const active=session,index=session.cursor;choiceTimer=setTimeout(()=>{if(session===active&&session.cursor===index)revealChoices(false)},Math.max(0,task.revealAt-Date.now()))}if(task.type==='choice')checkpoint()}
+function scheduleAutoNext() {
+  clearTimeout(advanceTimer);
+  if (view !== 'session' || !session?.feedback?.ok || !state.settings.autoNext ||
+      document.hidden || $('#dialog').open) return;
+  const answeredSession = session;
+  const answeredTask = session.queue[session.cursor];
+  advanceTimer = setTimeout(() => {
+    if (session === answeredSession && session.queue[session.cursor] === answeredTask &&
+        session.feedback?.ok && view === 'session' && !document.hidden && !$('#dialog').open) {
+      advance();
+    }
+  }, 450);
+}
+$('#dialog').addEventListener('close', scheduleAutoNext);
+document.addEventListener('visibilitychange', scheduleAutoNext);
 function feedbackHTML(w){const f=session.feedback;return `<div class="feedback ${f.ok?'good':'bad'}" role="status"><span>${f.ok?'Correct 正确':f.assisted&&f.match?'With a hint · 稍后独立回忆':f.input?'Not quite · 再核对一次':'Learn it · 记住这个答案'}</span><strong>${esc(w.word)}</strong><small lang="zh-CN">${esc(w.cn)}</small>${f.type!=='choice'&&f.input&&!f.match?`<small>Your answer: ${esc(f.input)}</small>`:''}</div>${f.type==='choice'?'':audioHTML(w)}`}
-function submitChoice(id){if(!session||session.feedback)return;const task=session.queue[session.cursor];if(task?.type!=='choice')return;const w=map.get(task.id);ensureChoice(task,w);if(id!==null&&(!task.revealed||!task.options.includes(id)))return;clearTimeout(choiceTimer);task.revealed=true;const ok=id===w.id;session.choiceTrials++;if(ok)session.choiceCorrect++;recordAttempt(w.id,ok,'choice');if(session.mode==='test'&&session.testKind==='mixed'){session.testResults.choice[w.id]=ok;if(Object.hasOwn(session.testResults.recall,w.id))session.results[w.id]=ok&&session.testResults.recall[w.id]}else session.results[w.id]=ok;session.feedback={type:'choice',selection:id,ok,match:ok,input:id?map.get(id)?.cn:''};
-if(session.mode==='learn'){if(!task.filler||!ok){session.choiceCounts[w.id]=ok?1:0;if(!ok){session.counts[w.id]=0;schedule(w.id,false);retryTask(w.id,'choice')}else if((session.counts[w.id]||0)<3&&!session.queue.slice(session.cursor+1).some(t=>t.id===w.id&&t.type==='recall'&&!t.filler)){retryTask(w.id,'recall')}}}else choiceProgress(w.id,ok,session.testKind!=='mixed');checkpoint();renderSession()}
-function submitAnswer(input){if(!session||session.feedback)return;const task=session.queue[session.cursor];if(task?.type!=='recall')return;const w=map.get(task.id),match=accepted(w).includes(norm(input)),ok=match&&!session.assisted;session.trials++;if(ok)session.correct++;recordAttempt(w.id,ok,'recall',!!session.assisted);if(session.mode==='test'&&session.testKind==='mixed'){session.testResults.recall[w.id]=ok;if(Object.hasOwn(session.testResults.choice,w.id))session.results[w.id]=ok&&session.testResults.choice[w.id]}else session.results[w.id]=ok;session.feedback={type:'recall',input,match,ok,assisted:!!session.assisted};session.assisted=false;
-if(session.mode==='learn'){if(!task.filler||!ok){const old=session.counts[w.id]||0;session.counts[w.id]=ok?old+1:0;if(!ok)schedule(w.id,false);if(session.counts[w.id]>=3)progress(w.id,true,'learn');else retryTask(w.id,'recall')}}else progress(w.id,ok&&(session.testKind!=='mixed'||session.testResults.choice[w.id]===true),'test');checkpoint();renderSession()}
+function gradeAnswer(task, feedback) {
+  const {ok, assisted=false, match=ok} = feedback;
+  const learning = session.mode === 'learn';
+  session.results[task.id] = ok;
+  session.feedback = feedback;
+  session.assisted = false;
+  recordAttempt(task.id, ok, task.type, assisted, match);
+  if (task.type === 'choice') {
+    session.choiceTrials++;
+    if (ok) session.choiceCorrect++;
+    choiceProgress(task.id, ok, !learning || ok);
+  } else {
+    session.trials++;
+    if (ok) session.correct++;
+    if (!learning || ok) progress(task.id, ok, session.mode);
+    else schedule(task.id, false);
+  }
+  if (learning && !ok) {
+    session.queue.splice(Math.min(session.queue.length,session.cursor+4),0,{id:task.id,type:task.type});
+  }
+  checkpoint();
+  renderSession();
+}
+function submitChoice(id) {
+  if (!session || session.feedback) return;
+  const task = session.queue[session.cursor];
+  if (task?.type !== 'choice') return;
+  ensureChoice(task,map.get(task.id));
+  if (id !== null && (!task.revealed || !task.options.includes(id))) return;
+  clearTimeout(choiceTimer);
+  task.revealed = true;
+  gradeAnswer(task,{type:'choice',selection:id,ok:id===task.id,match:id===task.id,input:id?map.get(id)?.cn:''});
+}
+function submitAnswer(input) {
+  if (!session || session.feedback) return;
+  const task = session.queue[session.cursor];
+  if (task?.type !== 'recall') return;
+  const match = accepted(map.get(task.id)).includes(norm(input));
+  gradeAnswer(task,{type:'recall',input,match,ok:match&&!session.assisted,assisted:!!session.assisted});
+}
 function nextTask(){if(!session)return;if(session.cursor>=session.queue.length){if(session.mode==='learn'&&(session.group+1)*5<session.ids.length){session.group++;buildGroup();checkpoint();return renderSession()}return finish()}checkpoint();renderSession()}
-function advance(){clearTimeout(choiceTimer);window.TTAudio?.stop();if(!session)return;session.cursor++;session.feedback=null;session.assisted=false;nextTask()}
+function advance(){clearTimeout(advanceTimer);clearTimeout(choiceTimer);window.TTAudio?.stop();if(!session)return;session.cursor++;session.feedback=null;session.assisted=false;nextTask()}
 function finish(){if(!session)return;const s=session;summary={mode:s.mode,testKind:s.testKind,choiceTrials:s.choiceTrials||0,choiceCorrect:s.choiceCorrect||0,ids:s.ids,scopeName:s.scopeName,total:s.ids.length,correct:s.correct,trials:s.trials,weak:s.ids.filter(id=>s.results[id]===false),duration:Math.max(1,Math.round((Date.now()-s.start)/60000))};state.sessions.unshift({mode:s.mode,total:s.ids.length,known:s.ids.filter(id=>known(id)==='known').length,time:Date.now(),minutes:summary.duration});state.sessions=state.sessions.slice(0,100);session=null;state.activeSession=null;save();renderSummary()}
-function renderSummary(){const s=summary;if(!s)return show('learn');const choiceTest=s.mode==='test'&&s.testKind==='meaning',trials=choiceTest?s.choiceTrials:s.trials,correct=choiceTest?s.choiceCorrect:s.correct;$('#session-view').innerHTML=`<div class="summary"><h1>Session complete.</h1><p>${s.mode==='learn'?'词义选择与三次拼写回忆，已完成。':choiceTest?'选对词义后，再用拼写检验记忆。':s.testKind==='mixed'?`释义 ${s.choiceTrials?Math.round(s.choiceCorrect/s.choiceTrials*100):0}% · 拼写 ${s.trials?Math.round(s.correct/s.trials*100):0}%`:'Review the words you missed.'}</p><div class="summary-stats"><div><b>${s.total}</b><small>Words 词汇</small></div><div><b>${trials?Math.round(correct/trials*100):0}%</b><small>${choiceTest?'Meaning 释义正确率':'Spelling 拼写正确率'}</small></div><div><b>${s.weak.length}</b><small>Missed 错词</small></div></div>${s.weak.length?`<div class="summary-list">${s.weak.map(id=>{const w=map.get(id);return `<div><b>${esc(w.word)}</b><span lang="zh-CN">${esc(w.cn)}</span></div>`}).join('')}</div><button class="button" data-action="retry">Relearn 错词重学</button>`:''}${choiceTest?'<button class="button" data-action="spell-summary">Practice spelling 拼写检验</button>':''}<button class="button primary" data-view="learn">Done 完成</button><p class="summary-note">${s.mode==='learn'?'已安排间隔复习，之后回来再检验。':choiceTest?'选对一次不会直接记为已掌握。':'Missed words return in about 10 minutes.'}<br>${completed().length} words completed today · Daily goal ${goal()}</p></div>`}
-function method(){modal('How it works',`<div class="method"><h3>Daily plan</h3><p>每天 ${goal()} 词，包含少量旧错词和难词，优先复习昨天的错误。Daily mix 会兼顾所有分类。学完范围内每个词后，下一轮重新洗牌。</p><h3>Learn & test</h3><p>先理解图示和词义，再选中文释义，最后用拼写独立回忆。可单选释义、拼写或综合测试；错词会间隔重现。</p><h3>Pictures</h3><p>图示用于联想。具体词用场景，抽象词用概念图；图示不能代替完整释义。</p><h3>Audio</h3><p>US / UK dictionary audio. Verified recordings show their source; device speech is labeled as a fallback.</p><small>选择题答对不会替代独立拼写。这里采用主动回忆、反馈和间隔复习的实用安排，具体间隔可因人而异。</small><p style="margin-top:16px"><a href="https://doi.org/10.1126/science.1152408" target="_blank" rel="noopener">Retrieval practice</a> · <a href="https://pubmed.ncbi.nlm.nih.gov/21707204/" target="_blank" rel="noopener">Spaced review</a></p></div>`)}
+function renderSummary(){const s=summary;if(!s)return show('learn');const choiceTest=s.mode==='test'&&s.testKind==='meaning',trials=s.choiceTrials+s.trials,correct=s.choiceCorrect+s.correct;$('#session-view').innerHTML=`<div class="summary"><h1>Session complete.</h1><p>${s.mode==='learn'?'本轮学习已完成。':choiceTest?'选对词义后，再用拼写检验记忆。':s.testKind==='mixed'?'综合测试已完成。':'Review the words you missed.'}</p><div class="summary-stats"><div><b>${s.total}</b><small>Words 词汇</small></div><div><b>${trials?Math.round(correct/trials*100):0}%</b><small>Accuracy 正确率</small></div><div><b>${s.weak.length}</b><small>Missed 错词</small></div></div>${s.weak.length?`<div class="summary-list">${s.weak.map(id=>{const w=map.get(id);return `<div><b>${esc(w.word)}</b><span lang="zh-CN">${esc(w.cn)}</span></div>`}).join('')}</div><button class="button" data-action="retry">Relearn 错词重学</button>`:''}${choiceTest?'<button class="button" data-action="spell-summary">Practice spelling 拼写检验</button>':''}<button class="button primary" data-view="learn">Done 完成</button><p class="summary-note">${s.mode==='learn'?'已安排间隔复习，之后回来再检验。':choiceTest?'选对一次不会直接记为已掌握。':'Missed words return in about 10 minutes.'}<br>${completed().length} words completed today · Daily goal ${goal()}</p></div>`}
+function method(){modal('How it works',`<div class="method"><h3>Daily plan</h3><p>每天 ${goal()} 词，包含少量旧错词和难词，优先复习昨天的错误。Daily mix 会兼顾所有分类。学完范围内每个词后，下一轮重新洗牌。</p><h3>Learn & test</h3><p>先看词义和图示。学习和综合测试中，每个词考释义或拼写。学习时，答错或用了提示的词会再出现。</p><h3>Pictures</h3><p>图示用于联想。具体词用场景，抽象词用概念图；图示不能代替完整释义。</p><h3>Audio</h3><p>US / UK dictionary audio. Verified recordings show their source; device speech is labeled as a fallback.</p><small>选择题答对不会替代独立拼写。这里采用主动回忆、反馈和间隔复习的实用安排，具体间隔可因人而异。</small><p style="margin-top:16px"><a href="https://doi.org/10.1126/science.1152408" target="_blank" rel="noopener">Retrieval practice</a> · <a href="https://pubmed.ncbi.nlm.nih.gov/21707204/" target="_blank" rel="noopener">Spaced review</a></p></div>`)}
 
-function settings(){modal('设置',`<div class="settings-fields"><label class="field">每日目标<input id="goal" type="number" inputmode="numeric" min="1" max="${words.length}" value="${goal()}" aria-label="每日目标"><span class="goal-presets">${[35,40,100].map(n=>`<button type="button" data-goal="${n}">${n}</button>`).join('')}</span></label><label class="field">发音口音${select('accent',[['US','美式英语'],['UK','英式英语']],state.settings.accent,'发音口音')}</label><label class="field">播放速度${select('rate',[['0.8','慢速 0.8×'],['0.9','适中 0.9×'],['1','正常 1×']],String(state.settings.rate),'播放速度')}</label></div><p class="settings-info">收藏、间隔复习和未完成的一轮学习，都会保存在当前浏览器。旧版学习记录已保留；更换设备前可导出备份。</p><div class="settings-tools"><button class="text-button" data-action="backup">导出学习记录</button><button class="text-button" data-action="restore">导入备份</button></div>`,`<button class="button" data-action="close-dialog">取消</button><button class="button primary" data-action="save-settings">保存</button>`)}
+function settings(){modal('设置',`<div class="settings-fields"><label class="field">每日目标<input id="goal" type="number" inputmode="numeric" min="1" max="${words.length}" value="${goal()}" aria-label="每日目标"><span class="goal-presets">${[35,40,100].map(n=>`<button type="button" data-goal="${n}">${n}</button>`).join('')}</span></label><label class="auto-next-field"><input id="auto-next" type="checkbox" ${state.settings.autoNext?'checked':''}>答对后自动下一题</label><label class="field">发音口音${select('accent',[['US','美式英语'],['UK','英式英语']],state.settings.accent,'发音口音')}</label><label class="field">播放速度${select('rate',[['0.8','慢速 0.8×'],['0.9','适中 0.9×'],['1','正常 1×']],String(state.settings.rate),'播放速度')}</label></div><p class="settings-info">收藏、间隔复习和未完成的一轮学习，都会保存在当前浏览器。旧版学习记录已保留；更换设备前可导出备份。</p><div class="settings-tools"><button class="text-button" data-action="backup">导出学习记录</button><button class="text-button" data-action="restore">导入备份</button></div>`,`<button class="button" data-action="close-dialog">取消</button><button class="button primary" data-action="save-settings">保存</button>`)}
 function download(name,text,type){const u=URL.createObjectURL(new Blob(['\ufeff',text],{type}));const a=document.createElement('a');a.download=name;a.href=u;a.click();setTimeout(()=>URL.revokeObjectURL(u),2500)}
 function backup(){download('TT-word-学习记录-'+day()+'.json',JSON.stringify({app:'wordroom',version:1,exportedAt:new Date().toISOString(),state},null,2),'application/json');toast('学习记录已导出')}
 function restore(){let f=$('#backup-file');if(!f){f=document.createElement('input');f.type='file';f.id='backup-file';f.accept='.json';f.hidden=true;document.body.appendChild(f);f.onchange=async()=>{try{const file=f.files[0];if(!file)return;if(file.size>6000000)throw Error();const b=JSON.parse((await file.text()).replace(/^\ufeff/,''));const s=b.state;if(b.app!=='wordroom'||!s||!Array.isArray(s.favorites)||!s.mastery||!s.daily)throw Error();state.favorites=unique([...state.favorites,...s.favorites.filter(id=>map.has(id))]);for(const[id,v]of Object.entries(s.mastery))if(map.has(id)&&['known','learning','new'].includes(v))state.mastery[id]=v;for(const[id,v]of Object.entries(s.schedule||{}))if(map.has(id)&&Number.isFinite(v?.due)&&Number.isFinite(v?.step))state.schedule[id]={due:v.due,step:Math.max(0,Math.min(5,v.step)),lastSuccessDay:typeof v.lastSuccessDay==='string'?v.lastSuccessDay:null};for(const[d,ids]of Object.entries(s.daily))if(/^\d{4}-\d{2}-\d{2}$/.test(d)&&Array.isArray(ids))state.daily[d]=unique([...(state.daily[d]||[]),...ids.filter(id=>map.has(id))]);window.TTLearning?.merge?.(state,words,s);save();$('#dialog').close();show(view);toast('已合并收藏与学习记录')}catch{toast('请选择本网站导出的有效备份。')}finally{f.value=''}}}f.click()}
@@ -1024,12 +1205,23 @@ if(a==='hint'&&session&&session.queue[session.cursor]?.type==='recall'){session.
 if(a==='retry'&&summary)start('learn',summary.weak,'Retry · '+scopeName());
 if(a==='learn-one'){const w=map.get(x.id);$('#dialog').close();category=w.category;unit=w.unit;start('learn',[w.id])}
 if(a==='settings')settings();if(a==='method')method();if(a==='close-dialog')$('#dialog').close();
-if(a==='save-settings'){const g=Number($('#goal').value);if(!Number.isInteger(g)||g<1||g>words.length){toast(`请输入 1–${words.length} 的整数`);$('#goal').focus();return}state.settings={...state.settings,goal:g,accent:$('#accent').value,rate:Number($('#rate').value)};save();window.TTAudio?.stop();$('#dialog').close();if(view==='learn')renderLearn();else if(view==='session')renderSession();toast('设置已保存')}
+if(a==='save-settings'){const g=Number($('#goal').value);if(!Number.isInteger(g)||g<1||g>words.length){toast(`请输入 1–${words.length} 的整数`);$('#goal').focus();return}state.settings={...state.settings,goal:g,autoNext:$('#auto-next').checked,accent:$('#accent').value,rate:Number($('#rate').value)};save();window.TTAudio?.stop();$('#dialog').close();if(view==='learn')renderLearn();else if(view==='session')renderSession();toast('设置已保存')}
 if(a==='backup')backup();if(a==='restore')restore();
 if(a==='export'){const a=filtered();if(!a.length)return toast('当前没有可导出的词汇。');const safe=v=>'"'+String(v??'').replace(/^[=+@-]/,'\t$&').replace(/"/g,'""')+'"';download('TT-word-词表-'+day()+'.csv',[['英文','中文释义','英文简释','分类','单元','来源','页码'],...a.map(w=>[w.word,w.cn,w.definition,catMap.get(w.category).name,w.unitName,w.source,w.page])].map(row=>row.map(safe).join(',')).join('\r\n'),'text/csv;charset=utf-8');toast('词表已导出')}
 });
 document.addEventListener('input',e=>{if(e.target.id==='search'){query=e.target.value;page=1;$('#clear').hidden=!query;renderRows()}});
 document.addEventListener('change',e=>{const x=e.target;if(x.id==='mix-scope'&&x.value!=='all'){const [cat,id]=x.value.split('/');category=cat;changeStudyUnit(id);return}if(x.id==='collection-filter'){category=x.value;unit='all';page=1;renderLibrary()}if(x.id==='unit'){if(view==='learn')changeStudyUnit(x.value);else{unit=x.value;page=1;renderLibrary()}}if(x.id==='status'){status=x.value;page=1;renderRows()}if(x.id==='sort'){sort=x.value;page=1;renderRows()}if(x.id==='hide'){hide=x.checked;renderRows()}});
+function checkTypedWord(event) {
+  const field = event.target;
+  if (field.id !== 'answer' || event.isComposing || !state.settings.autoNext ||
+      !session || session.feedback || session.assisted) return;
+  const task = session.queue[session.cursor];
+  if (task?.type !== 'recall') return;
+  const typed = field.value.trim();
+  if (typed && accepted(map.get(task.id)).includes(norm(typed))) submitAnswer(typed);
+}
+document.addEventListener('input', checkTypedWord);
+document.addEventListener('compositionend', checkTypedWord);
 document.addEventListener('submit',e=>{if(e.target.id==='answer-form'){e.preventDefault();submitAnswer($('#answer').value.trim())}});
 document.addEventListener('keydown',e=>{if(view==='session'&&session&&!session.feedback&&session.queue[session.cursor]?.type==='choice'&&session.queue[session.cursor].revealed&&!['INPUT','SELECT','TEXTAREA'].includes(document.activeElement.tagName)&&!$('#dialog').open&&/^[1-4]$/.test(e.key)){const id=session.queue[session.cursor].options[Number(e.key)-1];if(id){e.preventDefault();submitChoice(id);return}}if(e.key==='/'&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)&&!$('#dialog').open){e.preventDefault();show('library');$('#search').focus()}});
 $('#dialog').addEventListener('click',e=>{if(e.target===$('#dialog')){const r=e.target.getBoundingClientRect();if(e.clientX<r.left||e.clientX>r.right||e.clientY<r.top||e.clientY>r.bottom)e.target.close()}});
